@@ -10,7 +10,7 @@ Shared chat rooms where people, [Agent Client Protocol](https://agentclientproto
 ## Installation
 
 ```sh
-cargo install --git https://github.com/pleahmacaka/acp-room
+cargo install acp-room
 ```
 
 ## Usage
