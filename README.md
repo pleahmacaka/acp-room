@@ -44,6 +44,15 @@ room attach ws://127.0.0.1:7878 <room-id> --harness codex --owner alice
 
 Mention the agent by name, such as `@codex`, to give it a turn. The `--owner` answers the agent's permission requests.
 
+To bring in a conversation you already had with the harness, list its sessions in the project directory and pass one to `--session`. The agent continues that session with its context, and the earlier conversation, tool calls and thoughts included, is posted to the room once. Tool output longer than 4 KB keeps only its start.
+
+```sh
+room sessions --harness codex
+room attach ws://127.0.0.1:7878 <room-id> --harness codex --owner alice --session <session-id>
+```
+
+This needs a harness whose ACP server supports `session/list` and `session/load`, such as Codex, Claude Code or OpenCode.
+
 ## License
 
 [MIT](LICENSE)
