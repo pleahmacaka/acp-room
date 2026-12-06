@@ -11,11 +11,11 @@ use agent_client_protocol::schema::MaybeUndefined;
 use anyhow::Context;
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::{self, Sender};
+use tokio::sync::mpsc::{self, Receiver, Sender};
 use tokio_tungstenite::WebSocketStream;
-use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request};
 use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 use uuid::Uuid;
 
 use crate::event::{Down, Envelope, Event, Participant, RoomInfo};
@@ -67,7 +67,7 @@ fn load(dir: &Path) -> anyhow::Result<HashMap<String, Shared<Room>>> {
         };
 
         let log = read_log(&path).with_context(|| format!("reading {}", path.display()))?;
-        let room = Room::new(log, Some(append(&path)?));
+        let room = Room::new(log, Some(append(&path)?))?;
         rooms.insert(id, Arc::new(Mutex::new(room)));
     }
 
@@ -126,14 +126,12 @@ impl Server {
     ) -> anyhow::Result<()> {
         let room = self.room(id)?;
         let conn = self.next_conn.fetch_add(1, Ordering::Relaxed);
-        let (tx, mut rx) = mpsc::channel(SUBSCRIBER_BUFFER);
-        lock(&room).subscribe(conn, since, tx);
+        let mut rx = lock(&room).subscribe(conn, since)?;
 
         let (mut sink, mut stream) = ws.split();
         let mut writer = tokio::spawn(async move {
-            while let Some(down) = rx.recv().await {
-                let text = serde_json::to_string(&down)?;
-                sink.send(Message::text(text)).await?;
+            while let Some(text) = rx.recv().await {
+                sink.send(Message::Text(text)).await?;
             }
             sink.close().await?;
 
@@ -198,7 +196,7 @@ impl Server {
         Ok(())
     }
 
-    fn room(&self, id: &str) -> io::Result<Shared<Room>> {
+    fn room(&self, id: &str) -> anyhow::Result<Shared<Room>> {
         let mut rooms = lock(&self.rooms);
         if let Some(room) = rooms.get(id) {
             return Ok(room.clone());
@@ -208,7 +206,7 @@ impl Server {
             Some(dir) => Some(append(&dir.join(format!("{id}.jsonl")))?),
             None => None,
         };
-        let room = Arc::new(Mutex::new(Room::new(Vec::new(), file)));
+        let room = Arc::new(Mutex::new(Room::new(Vec::new(), file)?));
         rooms.insert(id.to_owned(), room.clone());
 
         Ok(room)
@@ -216,31 +214,37 @@ impl Server {
 }
 
 struct Room {
-    log: Vec<Envelope>,
+    log: Vec<(u64, Utf8Bytes)>,
     seq: u64,
     updated_at: i64,
     title: Option<String>,
     present: Vec<Participant>,
-    subscribers: Vec<(u64, Sender<Down>)>,
+    subscribers: Vec<(u64, Sender<Utf8Bytes>)>,
     file: Option<File>,
 }
 
 impl Room {
-    fn new(log: Vec<Envelope>, file: Option<File>) -> Self {
+    fn new(log: Vec<Envelope>, file: Option<File>) -> anyhow::Result<Self> {
         let mut title = None;
         for envelope in &log {
             apply_title(&mut title, envelope.event.title());
         }
+        let seq = log.last().map_or(0, |envelope| envelope.seq);
+        let updated_at = log.last().map_or(0, |envelope| envelope.at);
+        let log = log
+            .into_iter()
+            .map(|envelope| Ok((envelope.seq, frame(&Down::Envelope(Box::new(envelope)))?)))
+            .collect::<anyhow::Result<_>>()?;
 
-        Self {
-            seq: log.last().map_or(0, |envelope| envelope.seq),
-            updated_at: log.last().map_or(0, |envelope| envelope.at),
-            title,
+        Ok(Self {
             log,
+            seq,
+            updated_at,
+            title,
             present: Vec::new(),
             subscribers: Vec::new(),
             file,
-        }
+        })
     }
 
     fn info(&self, id: &str) -> (i64, RoomInfo) {
@@ -252,20 +256,26 @@ impl Room {
         (self.updated_at, info)
     }
 
-    fn subscribe(&mut self, conn: u64, since: Option<u64>, tx: Sender<Down>) {
-        let replay = since
-            .map(|since| self.log.iter().filter(move |envelope| envelope.seq > since))
-            .into_iter()
-            .flatten()
-            .map(|envelope| Down::Envelope(Box::new(envelope.clone())));
-        let hello = Down::Hello {
+    fn subscribe(&mut self, conn: u64, since: Option<u64>) -> anyhow::Result<Receiver<Utf8Bytes>> {
+        let replay = since.map_or_else(Vec::new, |since| {
+            self.log
+                .iter()
+                .filter(|(seq, _)| *seq > since)
+                .map(|(_, text)| text.clone())
+                .collect()
+        });
+        let hello = frame(&Down::Hello {
             present: self.present.clone(),
             seq: self.seq,
-        };
+        })?;
 
-        if replay.chain([hello]).all(|down| tx.try_send(down).is_ok()) {
-            self.subscribers.push((conn, tx));
+        let (tx, rx) = mpsc::channel(replay.len() + 1 + SUBSCRIBER_BUFFER);
+        for text in replay.into_iter().chain([hello]) {
+            let _ = tx.try_send(text);
         }
+        self.subscribers.push((conn, tx));
+
+        Ok(rx)
     }
 
     fn receive(
@@ -280,7 +290,7 @@ impl Room {
                 self.present.push(who.clone());
                 *identity = Some(who.clone());
 
-                self.send_to(conn, &Down::Joined { you: who.clone() });
+                self.send_to(conn, &Down::Joined { you: who.clone() })?;
                 self.publish(Event::Join { who })
             }
             Event::Join { .. } => Ok(()),
@@ -312,28 +322,33 @@ impl Room {
 
         self.updated_at = envelope.at;
         apply_title(&mut self.title, envelope.event.title());
+        let stored = envelope.event.is_stored();
+        let seq = envelope.seq;
+        let text = frame(&Down::Envelope(Box::new(envelope)))?;
 
-        if envelope.event.is_stored() {
+        if stored {
             // stored before fan-out so no subscriber sees an event a crash could lose
             if let Some(file) = &mut self.file {
-                let mut line = serde_json::to_vec(&envelope)?;
+                let mut line = Vec::with_capacity(text.len() + 1);
+                line.extend_from_slice(text.as_bytes());
                 line.push(b'\n');
                 file.write_all(&line)?;
             }
-            self.log.push(envelope.clone());
+            self.log.push((seq, text.clone()));
         }
 
-        self.subscribers.retain(|(_, tx)| {
-            tx.try_send(Down::Envelope(Box::new(envelope.clone())))
-                .is_ok()
-        });
+        self.subscribers
+            .retain(|(_, tx)| tx.try_send(text.clone()).is_ok());
 
         Ok(())
     }
 
-    fn send_to(&mut self, conn: u64, down: &Down) {
+    fn send_to(&mut self, conn: u64, down: &Down) -> anyhow::Result<()> {
+        let text = frame(down)?;
         self.subscribers
-            .retain(|(id, tx)| *id != conn || tx.try_send(down.clone()).is_ok());
+            .retain(|(id, tx)| *id != conn || tx.try_send(text.clone()).is_ok());
+
+        Ok(())
     }
 
     fn free_name(&self, base: &str) -> String {
@@ -348,6 +363,10 @@ impl Room {
             .find(|name| !taken(name))
             .unwrap_or_else(|| format!("{base}-{}", self.present.len() + 2))
     }
+}
+
+fn frame(down: &Down) -> serde_json::Result<Utf8Bytes> {
+    serde_json::to_string(down).map(Utf8Bytes::from)
 }
 
 fn append(path: &Path) -> io::Result<File> {

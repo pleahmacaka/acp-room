@@ -4,6 +4,7 @@ use acp_room::attach;
 use acp_room::connect::{self, TurnPolicy};
 use acp_room::link;
 use agent_client_protocol::Stdio;
+use agent_client_protocol::v1::schema::SessionId;
 use anyhow::Context;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
@@ -41,6 +42,18 @@ enum Command {
         #[arg(long, value_enum, default_value_t = TurnPolicy::Wait)]
         turn: TurnPolicy,
     },
+    #[command(about = "List a harness's earlier sessions in the current directory")]
+    Sessions {
+        #[arg(long)]
+        harness: String,
+        #[arg(long, help = "Use the portable install in this directory")]
+        portable: Option<PathBuf>,
+        #[arg(
+            long,
+            help = "Directory the sessions ran in [default: current directory]"
+        )]
+        cwd: Option<PathBuf>,
+    },
     #[command(about = "Join a coding agent harness to a room")]
     Attach {
         url: String,
@@ -66,6 +79,11 @@ enum Command {
             help = "Earlier messages to show the agent when it joins"
         )]
         history: usize,
+        #[arg(
+            long,
+            help = "Continue this earlier session, as `room sessions` shows it"
+        )]
+        session: Option<String>,
         #[command(flatten)]
         endpoint: EndpointArgs,
     },
@@ -111,6 +129,21 @@ fn api_arg() -> impl TypedValueParser<Value = Api> {
     })
 }
 
+fn detect(harness: &str, portable: Option<PathBuf>) -> anyhow::Result<tackroom::Detected> {
+    match portable {
+        Some(dir) => {
+            let found =
+                tackroom::harness(harness).with_context(|| format!("unknown harness {harness}"))?;
+            Ok(tackroom::open(found, &dir)?)
+        }
+        None => attach::find(harness),
+    }
+}
+
+fn absolute(cwd: Option<PathBuf>) -> std::io::Result<PathBuf> {
+    cwd.map_or_else(std::env::current_dir, std::path::absolute)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match Cli::parse().command {
@@ -132,6 +165,21 @@ async fn main() -> anyhow::Result<()> {
                 .unwrap_or_else(|| "guest".to_owned());
             connect::run(connect::Options { url, name, turn }, Stdio::new()).await
         }
+        Command::Sessions {
+            harness,
+            portable,
+            cwd,
+        } => {
+            let transport = attach::spawnable(&detect(&harness, portable)?)?;
+            for session in attach::sessions(transport, absolute(cwd)?).await? {
+                println!(
+                    "{}  {}",
+                    session.session_id.0,
+                    session.title.unwrap_or_default()
+                );
+            }
+            Ok(())
+        }
         Command::Attach {
             url,
             room,
@@ -140,26 +188,20 @@ async fn main() -> anyhow::Result<()> {
             owner,
             cwd,
             history,
+            session,
             endpoint,
         } => {
-            let mut detected = match portable {
-                Some(dir) => {
-                    let found = tackroom::harness(&harness)
-                        .with_context(|| format!("unknown harness {harness}"))?;
-                    tackroom::open(found, &dir)?
-                }
-                None => attach::find(&harness)?,
-            };
+            let mut detected = detect(&harness, portable)?;
             if let Some((api, endpoint)) = endpoint.into_endpoint() {
                 detected.install.set_endpoint(api, &endpoint)?;
             }
 
-            let cwd = cwd.map_or_else(std::env::current_dir, Ok)?;
             let options = attach::Options {
                 url: link::room_url(&url, &room),
                 owner,
-                cwd,
+                cwd: absolute(cwd)?,
                 history,
+                session: session.map(SessionId::new),
             };
             let transport = attach::spawnable(&detected)?;
             attach::run(options, harness, transport).await

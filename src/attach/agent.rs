@@ -1,14 +1,17 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest,
+    CancelNotification, ClientCapabilities, Content, ContentBlock, CreateTerminalRequest,
     CreateTerminalResponse, FileSystemCapabilities, Implementation, InitializeRequest,
-    KillTerminalRequest, KillTerminalResponse, NewSessionRequest, PromptRequest, PromptResponse,
-    ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    InitializeResponse, KillTerminalRequest, KillTerminalResponse, ListSessionsRequest,
+    LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse, ReadTextFileRequest,
+    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionId,
-    SessionNotification, SessionUpdate, TerminalOutputRequest, WaitForTerminalExitRequest,
-    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
+    SessionInfo, SessionNotification, SessionUpdate, TerminalOutputRequest, ToolCall,
+    ToolCallContent, ToolCallId, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
+    WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
@@ -30,6 +33,9 @@ struct Ask {
 
 type Done = Result<PromptResponse, Error>;
 
+const TOOL_CONTENT_LIMIT: usize = 4 * 1024;
+const PAGE_LIMIT: usize = 4 << 20;
+
 pub async fn run(
     options: Options,
     harness: String,
@@ -38,7 +44,8 @@ pub async fn run(
     let (mut session, rx) = Session::join(&options, harness).await?;
     let local = Local::new(&options.cwd)?;
     let cwd = options.cwd;
-    let (updates_tx, updates_rx) = mpsc::unbounded_channel();
+    let load = options.session;
+    let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
 
     Client
@@ -141,7 +148,8 @@ pub async fn run(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let id = start_session(&cx, cwd).await?;
+            let id = start_session(&cx, cwd, load).await?;
+            session.import(&id, &mut updates_rx);
             let Err(error) = session.drive(&cx, &id, rx, updates_rx, asks_rx).await;
 
             Err(Error::internal_error().data(format!("{error:#}")))
@@ -151,10 +159,57 @@ pub async fn run(
     Ok(())
 }
 
+pub async fn sessions(
+    transport: DynConnectTo<Client>,
+    cwd: PathBuf,
+) -> anyhow::Result<Vec<SessionInfo>> {
+    let sessions = Client
+        .v1()
+        .name("acp-room")
+        .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
+            let init = initialize(&cx).await?;
+            if init.agent_capabilities.session_capabilities.list.is_none() {
+                return Err(Error::invalid_request().data("this harness cannot list its sessions"));
+            }
+
+            let page = cx
+                .send_request(ListSessionsRequest::new().cwd(cwd))
+                .block_task()
+                .await?;
+
+            Ok(page.sessions)
+        })
+        .await?;
+
+    Ok(sessions)
+}
+
 async fn start_session(
     cx: &ConnectionTo<Agent>,
-    cwd: std::path::PathBuf,
+    cwd: PathBuf,
+    load: Option<SessionId>,
 ) -> Result<SessionId, Error> {
+    let init = initialize(cx).await?;
+
+    let Some(id) = load else {
+        let session = cx
+            .send_request(NewSessionRequest::new(cwd))
+            .block_task()
+            .await?;
+        return Ok(session.session_id);
+    };
+
+    if !init.agent_capabilities.load_session {
+        return Err(Error::invalid_request().data("this harness cannot load sessions"));
+    }
+    cx.send_request(LoadSessionRequest::new(id.clone(), cwd))
+        .block_task()
+        .await?;
+
+    Ok(id)
+}
+
+async fn initialize(cx: &ConnectionTo<Agent>) -> Result<InitializeResponse, Error> {
     let capabilities = ClientCapabilities::new()
         .fs(FileSystemCapabilities::new()
             .read_text_file(true)
@@ -166,14 +221,7 @@ async fn start_session(
             .client_info(Implementation::new("acp-room", env!("CARGO_PKG_VERSION"))),
     )
     .block_task()
-    .await?;
-
-    let session = cx
-        .send_request(NewSessionRequest::new(cwd))
-        .block_task()
-        .await?;
-
-    Ok(session.session_id)
+    .await
 }
 
 struct Session {
@@ -204,7 +252,7 @@ impl Session {
             who: Participant::Agent(harness),
         });
 
-        let mut chat = Chat::new(options.history);
+        let mut chat = Chat::new(options.history, options.session.clone());
         let mut agents = HashSet::new();
         let me = loop {
             match rx.recv().await.context("room closed before joining")? {
@@ -230,6 +278,57 @@ impl Session {
         };
 
         Ok((session, rx))
+    }
+
+    fn import(&mut self, id: &SessionId, updates: &mut UnboundedReceiver<SessionUpdate>) {
+        let mut history: Vec<SessionUpdate> = Vec::new();
+        let mut calls = HashMap::new();
+        let again = self.chat.has_history(id);
+
+        while let Ok(update) = updates.try_recv() {
+            match update {
+                _ if again => {}
+                SessionUpdate::SessionInfoUpdate(_) => self.on_update(update),
+                SessionUpdate::ToolCall(call) => fold(&mut history, &mut calls, call),
+                SessionUpdate::ToolCallUpdate(update) => {
+                    let earlier = calls
+                        .get(&update.tool_call_id)
+                        .and_then(|&at| history.get_mut(at));
+                    match earlier {
+                        Some(SessionUpdate::ToolCall(call)) => call.update(update.fields),
+                        _ => {
+                            if let Ok(call) = ToolCall::try_from(update) {
+                                fold(&mut history, &mut calls, call);
+                            }
+                        }
+                    }
+                }
+                SessionUpdate::UserMessageChunk(_)
+                | SessionUpdate::AgentMessageChunk(_)
+                | SessionUpdate::AgentThoughtChunk(_)
+                    if !history.last_mut().is_some_and(|last| merge(last, &update)) =>
+                {
+                    history.push(update);
+                }
+                _ => {}
+            }
+        }
+
+        for update in &mut history {
+            if let SessionUpdate::ToolCall(call) = update {
+                trim(call);
+            }
+        }
+
+        let user = self.owner.clone().unwrap_or_else(|| "user".to_owned());
+        for page in pages(history) {
+            self.room.send(Event::History {
+                agent: self.me.clone(),
+                user: user.clone(),
+                session: id.clone(),
+                updates: page,
+            });
+        }
     }
 
     async fn drive(
@@ -423,4 +522,84 @@ impl Session {
             ));
         }
     }
+}
+
+fn fold(history: &mut Vec<SessionUpdate>, calls: &mut HashMap<ToolCallId, usize>, call: ToolCall) {
+    match calls.get(&call.tool_call_id) {
+        Some(&at) => history[at] = SessionUpdate::ToolCall(call),
+        None => {
+            calls.insert(call.tool_call_id.clone(), history.len());
+            history.push(SessionUpdate::ToolCall(call));
+        }
+    }
+}
+
+fn merge(last: &mut SessionUpdate, next: &SessionUpdate) -> bool {
+    let (last, next) = match (last, next) {
+        (SessionUpdate::UserMessageChunk(last), SessionUpdate::UserMessageChunk(next))
+        | (SessionUpdate::AgentMessageChunk(last), SessionUpdate::AgentMessageChunk(next))
+        | (SessionUpdate::AgentThoughtChunk(last), SessionUpdate::AgentThoughtChunk(next))
+            if last.message_id == next.message_id =>
+        {
+            (&mut last.content, &next.content)
+        }
+        _ => return false,
+    };
+    let (ContentBlock::Text(last), ContentBlock::Text(next)) = (last, next) else {
+        return false;
+    };
+
+    last.text.push_str(&next.text);
+    true
+}
+
+fn trim(call: &mut ToolCall) {
+    call.raw_input = None;
+    call.raw_output = None;
+
+    for item in &mut call.content {
+        let size = serde_json::to_vec(item).map_or(0, |bytes| bytes.len());
+        if size <= TOOL_CONTENT_LIMIT {
+            continue;
+        }
+
+        let note = format!("[truncated, {} KB]", size / 1024);
+        let short = match &*item {
+            ToolCallContent::Content(Content {
+                content: ContentBlock::Text(text),
+                ..
+            }) => format!("{}\n{note}", head(&text.text, TOOL_CONTENT_LIMIT)),
+            ToolCallContent::Diff(diff) => format!("{}: {note}", diff.path.display()),
+            _ => note,
+        };
+        *item = short.into();
+    }
+}
+
+fn head(text: &str, limit: usize) -> &str {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+
+    &text[..end]
+}
+
+fn pages(history: Vec<SessionUpdate>) -> Vec<Vec<SessionUpdate>> {
+    let mut pages: Vec<Vec<SessionUpdate>> = Vec::new();
+    let mut size = PAGE_LIMIT;
+
+    for update in history {
+        let bytes = serde_json::to_vec(&update).map_or(0, |bytes| bytes.len());
+        size += bytes;
+        if size > PAGE_LIMIT {
+            pages.push(Vec::new());
+            size = bytes;
+        }
+        if let Some(page) = pages.last_mut() {
+            page.push(update);
+        }
+    }
+
+    pages
 }

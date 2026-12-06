@@ -9,7 +9,7 @@ fn envelope(seq: u64, event: Event) -> Envelope {
 
 #[test]
 fn first_prompt_carries_history_then_only_new_messages() {
-    let mut chat = Chat::new(1);
+    let mut chat = Chat::new(1, None);
     chat.record(&envelope(1, say(human("alice"), "old")));
     chat.record(&envelope(2, say(human("alice"), "recent")));
     chat.mark_history();

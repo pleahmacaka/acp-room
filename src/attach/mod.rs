@@ -4,10 +4,11 @@ pub mod prompt;
 
 use std::path::PathBuf;
 
+use agent_client_protocol::v1::schema::SessionId;
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
 use anyhow::Context;
 
-pub use agent::run;
+pub use agent::{run, sessions};
 
 use crate::event::HumanId;
 
@@ -17,6 +18,7 @@ pub struct Options {
     pub owner: Option<HumanId>,
     pub cwd: PathBuf,
     pub history: usize,
+    pub session: Option<SessionId>,
 }
 
 pub fn find(id: &str) -> anyhow::Result<tackroom::Detected> {

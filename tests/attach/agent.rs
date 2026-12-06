@@ -49,6 +49,7 @@ fn options(url: &str, cwd: &std::path::Path) -> Options {
         owner: Some("alice".into()),
         cwd: cwd.to_owned(),
         history: 10,
+        session: None,
     }
 }
 

@@ -345,6 +345,12 @@ impl Session {
                 update: update @ SessionUpdate::SessionInfoUpdate(_),
                 ..
             } => self.notify(cx, update.clone()),
+            Event::History {
+                agent,
+                user,
+                updates,
+                ..
+            } => self.notify_all(cx, history(agent, user, updates.clone())),
             _ => {}
         }
     }
@@ -361,6 +367,12 @@ impl Session {
             } => self.lock().agent_left(&name),
             Event::Message { from, content } => self.message(cx, envelope.seq, &from, content),
             Event::AgentUpdate { agent, update } => self.agent_update(cx, &agent, update),
+            Event::History {
+                agent,
+                user,
+                updates,
+                ..
+            } => self.notify_all(cx, history(&agent, &user, updates)),
             Event::TurnEnd { agent, upto, .. } => self.lock().turn_ended(&agent, upto),
             Event::PermissionAsk { id, agent, to, req } => self.ask(cx, id, &agent, &to, req),
             Event::PermissionAnswer { id, by, .. } => {
@@ -421,17 +433,8 @@ impl Session {
             }
             update
             @ (SessionUpdate::AgentThoughtChunk(_) | SessionUpdate::SessionInfoUpdate(_)) => update,
-            SessionUpdate::ToolCall(mut call) => {
-                call.tool_call_id = scoped(agent, &call.tool_call_id);
-                call.title = format!("[{agent}] {}", call.title);
-                SessionUpdate::ToolCall(call)
-            }
-            SessionUpdate::ToolCallUpdate(mut update) => {
-                update.tool_call_id = scoped(agent, &update.tool_call_id);
-                if let Some(title) = update.fields.title.take() {
-                    update.fields.title = Some(format!("[{agent}] {title}"));
-                }
-                SessionUpdate::ToolCallUpdate(update)
+            update @ (SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)) => {
+                scoped_tool(agent, update)
             }
             _ => return,
         };
@@ -542,6 +545,47 @@ fn labeled(name: &str, content: ContentBlock, after_other: bool) -> ContentBlock
             ContentBlock::Text(text)
         }
         other => other,
+    }
+}
+
+fn history(agent: &str, user: &str, updates: Vec<SessionUpdate>) -> Vec<SessionUpdate> {
+    let mut agent_spoke = false;
+
+    updates
+        .into_iter()
+        .map(|update| match update {
+            SessionUpdate::UserMessageChunk(mut chunk) => {
+                chunk.content = labeled(user, chunk.content, false);
+                agent_spoke = false;
+                SessionUpdate::UserMessageChunk(chunk)
+            }
+            SessionUpdate::AgentMessageChunk(mut chunk) => {
+                if !agent_spoke {
+                    chunk.content = labeled(agent, chunk.content, false);
+                    agent_spoke = true;
+                }
+                SessionUpdate::AgentMessageChunk(chunk)
+            }
+            update => scoped_tool(agent, update),
+        })
+        .collect()
+}
+
+fn scoped_tool(agent: &str, update: SessionUpdate) -> SessionUpdate {
+    match update {
+        SessionUpdate::ToolCall(mut call) => {
+            call.tool_call_id = scoped(agent, &call.tool_call_id);
+            call.title = format!("[{agent}] {}", call.title);
+            SessionUpdate::ToolCall(call)
+        }
+        SessionUpdate::ToolCallUpdate(mut update) => {
+            update.tool_call_id = scoped(agent, &update.tool_call_id);
+            if let Some(title) = update.fields.title.take() {
+                update.fields.title = Some(format!("[{agent}] {title}"));
+            }
+            SessionUpdate::ToolCallUpdate(update)
+        }
+        update => update,
     }
 }
 

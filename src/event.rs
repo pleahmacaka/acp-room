@@ -3,7 +3,8 @@ use std::fmt;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, RequestPermissionOutcome, RequestPermissionRequest, SessionUpdate, StopReason,
+    ContentBlock, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionUpdate,
+    StopReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +62,12 @@ pub enum Event {
         agent: AgentId,
         update: SessionUpdate,
     },
+    History {
+        agent: AgentId,
+        user: HumanId,
+        session: SessionId,
+        updates: Vec<SessionUpdate>,
+    },
     TurnEnd {
         agent: AgentId,
         stop: Option<StopReason>,
@@ -94,6 +101,7 @@ impl Event {
             ) => actor == who,
             (
                 Self::AgentUpdate { agent: name, .. }
+                | Self::History { agent: name, .. }
                 | Self::TurnEnd { agent: name, .. }
                 | Self::PermissionAsk { agent: name, .. },
                 Participant::Agent(id),
