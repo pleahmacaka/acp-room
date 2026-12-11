@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
@@ -5,6 +6,13 @@ use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
 use crate::event::{Envelope, Event, Participant, text_of};
 
 const TRANSCRIPT_BUDGET: usize = 8 * 1024;
+const YOU_ARE: &str = "You are ";
+const INTRO: &str = ", an AI agent in acp-room, a shared chat room with people and other agents. \
+Each message starts with its speaker's name in brackets. Reply to the newest messages addressed to you; \
+your reply is posted to the room.";
+const EARLIER: &str = "\n\nEarlier messages:\n";
+const NEW: &str = "\n\nNew messages:\n";
+const SINCE: &str = "New messages since your last turn:\n";
 
 #[derive(Debug, Clone)]
 struct Line {
@@ -131,6 +139,38 @@ impl Chat {
         self.lines.last().map_or(0, |line| line.seq)
     }
 
+    pub fn command(&mut self, me: &str, commands: &HashSet<String>) -> Option<Vec<ContentBlock>> {
+        let own = self.own.as_ref();
+        let fresh = self.lines[self.delivered..]
+            .iter()
+            .filter(|line| own.is_none_or(|id| !line.history_of(id)))
+            .filter(|line| !line.is_from_agent(me))
+            .collect::<Vec<_>>();
+        let [line] = fresh.as_slice() else {
+            return None;
+        };
+        let Body::Message { text, extra } = &line.body else {
+            return None;
+        };
+
+        let typed = text
+            .split_whitespace()
+            .skip_while(|word| word.starts_with('@'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let name = typed.strip_prefix('/')?.split_whitespace().next()?;
+        if !commands.contains(name) {
+            return None;
+        }
+
+        let blocks = std::iter::once(ContentBlock::from(typed.clone()))
+            .chain(extra.iter().cloned())
+            .collect();
+        self.delivered = self.lines.len();
+
+        Some(blocks)
+    }
+
     pub fn compose(&mut self, me: &str) -> Vec<ContentBlock> {
         let own = self.own.as_ref();
         let shown = |line: &&Line| own.is_none_or(|id| !line.history_of(id));
@@ -143,23 +183,18 @@ impl Chat {
         let mut text = String::new();
 
         if self.started {
-            text.push_str("New messages since your last turn:\n");
+            text.push_str(SINCE);
         } else {
-            let _ = write!(
-                text,
-                "You are {me}, an AI agent in acp-room, a shared chat room with people and other agents. \
-Each message starts with its speaker's name in brackets. Reply to the newest messages addressed to you; \
-your reply is posted to the room."
-            );
+            let _ = write!(text, "{YOU_ARE}{me}{INTRO}");
 
             let earlier = earlier.iter().filter(shown).collect::<Vec<_>>();
             let earlier = &earlier[earlier.len().saturating_sub(self.limit)..];
             if !earlier.is_empty() {
-                text.push_str("\n\nEarlier messages:\n");
+                text.push_str(EARLIER);
                 render(&mut text, earlier.iter().copied());
             }
 
-            text.push_str("\n\nNew messages:\n");
+            text.push_str(NEW);
         }
 
         render(&mut text, fresh.iter().copied());
@@ -172,6 +207,45 @@ your reply is posted to the room."
 
         blocks
     }
+}
+
+#[must_use]
+pub fn unframe(prompt: &str) -> Option<String> {
+    let fresh = match prompt.strip_prefix(SINCE) {
+        Some(fresh) => fresh,
+        None => {
+            let (_, rest) = prompt.strip_prefix(YOU_ARE)?.split_once(INTRO)?;
+            match rest.strip_prefix(NEW) {
+                Some(fresh) => fresh,
+                None => rest.strip_prefix(EARLIER)?.rsplit_once(NEW)?.1,
+            }
+        }
+    };
+
+    Some(unbracket(fresh))
+}
+
+fn unbracket(fresh: &str) -> String {
+    let mut speakers = fresh.split('\n').filter_map(speaker);
+    let Some(only) = speakers.next() else {
+        return fresh.to_owned();
+    };
+    if speakers.any(|other| other != only) {
+        return fresh.to_owned();
+    }
+
+    let tag = format!("[{only}] ");
+    fresh
+        .split('\n')
+        .map(|line| line.strip_prefix(&tag).unwrap_or(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn speaker(line: &str) -> Option<&str> {
+    line.strip_prefix('[')?
+        .split_once("] ")
+        .map(|(name, _)| name)
 }
 
 fn render<'a>(out: &mut String, lines: impl Iterator<Item = &'a Line>) {

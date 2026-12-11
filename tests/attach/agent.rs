@@ -1,8 +1,10 @@
+use acp_room::attach::prompt::Chat;
 use acp_room::attach::{self, Options};
-use acp_room::event::{Event, text_of};
+use acp_room::event::{Envelope, Event, text_of};
 use agent_client_protocol::v1::schema::{
-    ContentChunk, InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, SessionId, SessionNotification, SessionUpdate, StopReason,
+    AgentCapabilities, ContentChunk, InitializeRequest, InitializeResponse, LoadSessionRequest,
+    LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
+    SessionId, SessionNotification, SessionUpdate, StopReason,
 };
 use agent_client_protocol::{Agent, Channel, DynConnectTo};
 
@@ -94,4 +96,79 @@ async fn mention_wakes_the_agent_and_its_reply_reaches_the_room() {
     })
     .await;
     assert!(matches!(end.event, Event::TurnEnd { upto, .. } if upto == asked.seq));
+}
+
+fn loading_harness(stored: String) -> DynConnectTo<agent_client_protocol::Client> {
+    let (ours, theirs) = Channel::duplex();
+
+    tokio::spawn(
+        Agent
+            .v1()
+            .on_receive_request(
+                async |request: InitializeRequest, responder, _cx| {
+                    responder.respond(
+                        InitializeResponse::new(request.protocol_version)
+                            .agent_capabilities(AgentCapabilities::new().load_session(true)),
+                    )
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .on_receive_request(
+                async move |request: LoadSessionRequest, responder, cx| {
+                    for update in [
+                        SessionUpdate::UserMessageChunk(ContentChunk::new(stored.clone().into())),
+                        SessionUpdate::AgentMessageChunk(ContentChunk::new("on it".into())),
+                    ] {
+                        cx.send_notification(SessionNotification::new(
+                            request.session_id.clone(),
+                            update,
+                        ))?;
+                    }
+                    responder.respond(LoadSessionResponse::new())
+                },
+                agent_client_protocol::on_receive_request!(),
+            )
+            .connect_to(theirs),
+    );
+
+    DynConnectTo::new(ours)
+}
+
+#[tokio::test]
+async fn loaded_history_shows_what_people_typed() {
+    let mut chat = Chat::new(10, None);
+    chat.record(&Envelope {
+        seq: 1,
+        at: 0,
+        event: say(human("alice"), "@echo fix the build"),
+    });
+    let stored = text_of(&chat.compose("echo"));
+
+    let server = server(None).await;
+    let url = server.new_room();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut alice = join(&url, human("alice")).await;
+    let options = Options {
+        session: Some(SessionId::new("old")),
+        ..options(&url, cwd.path())
+    };
+    tokio::spawn(attach::run(options, "echo".into(), loading_harness(stored)));
+
+    let history = until(&mut alice.rx, |event| {
+        matches!(event, Event::History { .. })
+    })
+    .await;
+    let Event::History { updates, .. } = history.event else {
+        unreachable!();
+    };
+    let texts = updates
+        .iter()
+        .filter_map(|update| match update {
+            SessionUpdate::UserMessageChunk(chunk) | SessionUpdate::AgentMessageChunk(chunk) => {
+                Some(text_of(std::slice::from_ref(&chunk.content)))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(texts, ["@echo fix the build", "on it"]);
 }

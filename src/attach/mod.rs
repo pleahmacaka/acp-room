@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::SessionId;
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
 use anyhow::Context;
 
-pub use agent::{run, sessions};
+pub use agent::{run, run_reporting, sessions};
 
 use crate::event::HumanId;
 

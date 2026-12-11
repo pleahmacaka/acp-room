@@ -3,8 +3,8 @@ use std::fmt;
 
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, RequestPermissionOutcome, RequestPermissionRequest, SessionId, SessionUpdate,
-    StopReason,
+    ContentBlock, CreateElicitationRequest, CreateElicitationResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionId, SessionUpdate, StopReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +84,17 @@ pub enum Event {
         by: HumanId,
         outcome: RequestPermissionOutcome,
     },
+    QuestionAsk {
+        id: ReqId,
+        agent: AgentId,
+        to: Vec<HumanId>,
+        req: CreateElicitationRequest,
+    },
+    QuestionAnswer {
+        id: ReqId,
+        by: HumanId,
+        response: CreateElicitationResponse,
+    },
     Cancel {
         by: HumanId,
     },
@@ -103,11 +114,14 @@ impl Event {
                 Self::AgentUpdate { agent: name, .. }
                 | Self::History { agent: name, .. }
                 | Self::TurnEnd { agent: name, .. }
-                | Self::PermissionAsk { agent: name, .. },
+                | Self::PermissionAsk { agent: name, .. }
+                | Self::QuestionAsk { agent: name, .. },
                 Participant::Agent(id),
             )
             | (
-                Self::PermissionAnswer { by: name, .. } | Self::Cancel { by: name },
+                Self::PermissionAnswer { by: name, .. }
+                | Self::QuestionAnswer { by: name, .. }
+                | Self::Cancel { by: name },
                 Participant::Human(id),
             ) => name == id,
             _ => false,
@@ -118,7 +132,10 @@ impl Event {
     pub const fn is_stored(&self) -> bool {
         match self {
             Self::AgentUpdate { update, .. } => {
-                matches!(update, SessionUpdate::SessionInfoUpdate(_))
+                matches!(
+                    update,
+                    SessionUpdate::SessionInfoUpdate(_) | SessionUpdate::AvailableCommandsUpdate(_)
+                )
             }
             _ => true,
         }

@@ -3,8 +3,10 @@ use std::path::PathBuf;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, Content, ContentBlock, CreateTerminalRequest,
-    CreateTerminalResponse, FileSystemCapabilities, Implementation, InitializeRequest,
+    CancelNotification, ClientCapabilities, Content, ContentBlock, ContentChunk,
+    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
+    CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
+    ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
     InitializeResponse, KillTerminalRequest, KillTerminalResponse, ListSessionsRequest,
     LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse, ReadTextFileRequest,
     ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
@@ -17,18 +19,43 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use anyhow::{Context, bail};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+use tokio::sync::oneshot;
 
 use super::Options;
 use super::local::Local;
-use super::prompt::Chat;
+use super::prompt::{Chat, unframe};
 use crate::event::{
     AgentId, Down, Event, HumanId, Participant, ReqId, agent_names, mentions, text_of,
 };
 use crate::link::{self, RoomSender};
 
-struct Ask {
-    request: RequestPermissionRequest,
-    responder: Responder<RequestPermissionResponse>,
+enum Ask {
+    Permission(
+        RequestPermissionRequest,
+        Responder<RequestPermissionResponse>,
+    ),
+    Question(
+        CreateElicitationRequest,
+        Responder<CreateElicitationResponse>,
+    ),
+}
+
+enum Pending {
+    Permission(Responder<RequestPermissionResponse>),
+    Question(Responder<CreateElicitationResponse>),
+}
+
+impl Pending {
+    fn cancel(self) {
+        let _ = match self {
+            Self::Permission(responder) => responder.respond(RequestPermissionResponse::new(
+                RequestPermissionOutcome::Cancelled,
+            )),
+            Self::Question(responder) => {
+                responder.respond(CreateElicitationResponse::new(ElicitationAction::Cancel))
+            }
+        };
+    }
 }
 
 type Done = Result<PromptResponse, Error>;
@@ -41,12 +68,22 @@ pub async fn run(
     harness: String,
     transport: DynConnectTo<Client>,
 ) -> anyhow::Result<()> {
+    run_reporting(options, harness, transport, oneshot::channel().0).await
+}
+
+pub async fn run_reporting(
+    options: Options,
+    harness: String,
+    transport: DynConnectTo<Client>,
+    started: oneshot::Sender<SessionId>,
+) -> anyhow::Result<()> {
     let (mut session, rx) = Session::join(&options, harness).await?;
     let local = Local::new(&options.cwd)?;
     let cwd = options.cwd;
     let load = options.session;
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
+    let questions_tx = asks_tx.clone();
 
     Client
         .v1()
@@ -60,7 +97,14 @@ pub async fn run(
         )
         .on_receive_request(
             async move |request: RequestPermissionRequest, responder, _cx| {
-                let _ = asks_tx.send(Ask { request, responder });
+                let _ = asks_tx.send(Ask::Permission(request, responder));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |request: CreateElicitationRequest, responder, _cx| {
+                let _ = questions_tx.send(Ask::Question(request, responder));
                 Ok(())
             },
             agent_client_protocol::on_receive_request!(),
@@ -149,6 +193,7 @@ pub async fn run(
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
             let id = start_session(&cx, cwd, load).await?;
+            let _ = started.send(id.clone());
             session.import(&id, &mut updates_rx);
             let Err(error) = session.drive(&cx, &id, rx, updates_rx, asks_rx).await;
 
@@ -214,7 +259,8 @@ async fn initialize(cx: &ConnectionTo<Agent>) -> Result<InitializeResponse, Erro
         .fs(FileSystemCapabilities::new()
             .read_text_file(true)
             .write_text_file(true))
-        .terminal(true);
+        .terminal(true)
+        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
     cx.send_request(
         InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(capabilities)
@@ -232,8 +278,9 @@ struct Session {
     agents: HashSet<AgentId>,
     turn: Option<Turn>,
     wake: Option<HashSet<HumanId>>,
-    asks: HashMap<ReqId, Responder<RequestPermissionResponse>>,
+    asks: HashMap<ReqId, Pending>,
     next_ask: u64,
+    commands: HashSet<String>,
 }
 
 struct Turn {
@@ -275,6 +322,7 @@ impl Session {
             wake: None,
             asks: HashMap::new(),
             next_ask: 0,
+            commands: HashSet::new(),
         };
 
         Ok((session, rx))
@@ -284,9 +332,11 @@ impl Session {
         let mut history: Vec<SessionUpdate> = Vec::new();
         let mut calls = HashMap::new();
         let again = self.chat.has_history(id);
+        let mut commands = None;
 
         while let Ok(update) = updates.try_recv() {
             match update {
+                SessionUpdate::AvailableCommandsUpdate(_) => commands = Some(update),
                 _ if again => {}
                 SessionUpdate::SessionInfoUpdate(_) => self.on_update(update),
                 SessionUpdate::ToolCall(call) => fold(&mut history, &mut calls, call),
@@ -315,8 +365,17 @@ impl Session {
         }
 
         for update in &mut history {
-            if let SessionUpdate::ToolCall(call) = update {
-                trim(call);
+            match update {
+                SessionUpdate::ToolCall(call) => trim(call),
+                SessionUpdate::UserMessageChunk(ContentChunk {
+                    content: ContentBlock::Text(text),
+                    ..
+                }) => {
+                    if let Some(typed) = unframe(&text.text) {
+                        text.text = typed;
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -328,6 +387,9 @@ impl Session {
                 session: id.clone(),
                 updates: page,
             });
+        }
+        if let Some(commands) = commands {
+            self.on_update(commands);
         }
     }
 
@@ -389,8 +451,15 @@ impl Session {
             Event::PermissionAnswer {
                 id: ask, outcome, ..
             } => {
-                if let Some(responder) = self.asks.remove(&ask) {
+                if let Some(Pending::Permission(responder)) = self.asks.remove(&ask) {
                     let _ = responder.respond(RequestPermissionResponse::new(outcome));
+                }
+            }
+            Event::QuestionAnswer {
+                id: ask, response, ..
+            } => {
+                if let Some(Pending::Question(responder)) = self.asks.remove(&ask) {
+                    let _ = responder.respond(response);
                 }
             }
             Event::Cancel { by } => {
@@ -414,6 +483,13 @@ impl Session {
     }
 
     fn on_update(&mut self, update: SessionUpdate) {
+        if let SessionUpdate::AvailableCommandsUpdate(available) = &update {
+            self.commands = available
+                .available_commands
+                .iter()
+                .map(|command| command.name.clone())
+                .collect();
+        }
         match &update {
             SessionUpdate::AgentMessageChunk(chunk) => {
                 if let (Some(turn), ContentBlock::Text(text)) = (&mut self.turn, &chunk.content) {
@@ -423,7 +499,8 @@ impl Session {
             SessionUpdate::AgentThoughtChunk(_)
             | SessionUpdate::ToolCall(_)
             | SessionUpdate::ToolCallUpdate(_)
-            | SessionUpdate::SessionInfoUpdate(_) => {}
+            | SessionUpdate::SessionInfoUpdate(_)
+            | SessionUpdate::AvailableCommandsUpdate(_) => {}
             _ => return,
         }
 
@@ -433,7 +510,7 @@ impl Session {
         });
     }
 
-    fn on_ask(&mut self, Ask { request, responder }: Ask) {
+    fn on_ask(&mut self, ask: Ask) {
         let mut to = self
             .turn
             .as_ref()
@@ -444,22 +521,38 @@ impl Session {
             to.push(owner.clone());
         }
 
-        if to.is_empty() {
-            let _ = responder.respond(RequestPermissionResponse::new(
-                RequestPermissionOutcome::Cancelled,
-            ));
+        let nobody = to.is_empty();
+        let id = format!("{}-{}", self.me, self.next_ask);
+        let agent = self.me.clone();
+        let (event, pending) = match ask {
+            Ask::Permission(req, responder) => (
+                Event::PermissionAsk {
+                    id: id.clone(),
+                    agent,
+                    to,
+                    req,
+                },
+                Pending::Permission(responder),
+            ),
+            Ask::Question(req, responder) => (
+                Event::QuestionAsk {
+                    id: id.clone(),
+                    agent,
+                    to,
+                    req,
+                },
+                Pending::Question(responder),
+            ),
+        };
+
+        if nobody {
+            pending.cancel();
             return;
         }
 
-        let id = format!("{}-{}", self.me, self.next_ask);
         self.next_ask += 1;
-        self.asks.insert(id.clone(), responder);
-        self.room.send(Event::PermissionAsk {
-            id,
-            agent: self.me.clone(),
-            to,
-            req: request,
-        });
+        self.asks.insert(id, pending);
+        self.room.send(event);
     }
 
     fn on_done(&mut self, done: Done) {
@@ -501,7 +594,10 @@ impl Session {
             return;
         };
 
-        let prompt = self.chat.compose(&self.me);
+        let prompt = self
+            .chat
+            .command(&self.me, &self.commands)
+            .unwrap_or_else(|| self.chat.compose(&self.me));
         self.turn = Some(Turn {
             starters,
             upto: self.chat.last_seq(),
@@ -516,10 +612,8 @@ impl Session {
     }
 
     fn cancel_asks(&mut self) {
-        for (_, responder) in self.asks.drain() {
-            let _ = responder.respond(RequestPermissionResponse::new(
-                RequestPermissionOutcome::Cancelled,
-            ));
+        for (_, pending) in self.asks.drain() {
+            pending.cancel();
         }
     }
 }

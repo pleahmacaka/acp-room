@@ -3,12 +3,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use agent_client_protocol::v1::schema::{
-    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, Implementation,
-    InitializeRequest, InitializeResponse, ListSessionsRequest, ListSessionsResponse,
-    LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest, NewSessionResponse,
-    PromptRequest, PromptResponse, RequestPermissionOutcome, RequestPermissionRequest,
-    SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities, SessionNotification,
-    SessionUpdate, StopReason, ToolCallId,
+    AgentCapabilities, CancelNotification, ContentBlock, ContentChunk, CreateElicitationRequest,
+    CreateElicitationResponse, ElicitationAction, ElicitationMode, ElicitationScope,
+    Implementation, InitializeRequest, InitializeResponse, ListSessionsRequest,
+    ListSessionsResponse, LoadSessionRequest, LoadSessionResponse, Meta, NewSessionRequest,
+    NewSessionResponse, PromptRequest, PromptResponse, RequestPermissionOutcome,
+    RequestPermissionRequest, SessionCapabilities, SessionId, SessionInfo, SessionListCapabilities,
+    SessionNotification, SessionUpdate, StopReason, ToolCallId,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, ConnectTo, Error, RequestCancellationHandle};
@@ -375,7 +376,8 @@ impl Session {
             } => self.notify_all(cx, history(&agent, &user, updates)),
             Event::TurnEnd { agent, upto, .. } => self.lock().turn_ended(&agent, upto),
             Event::PermissionAsk { id, agent, to, req } => self.ask(cx, id, &agent, &to, req),
-            Event::PermissionAnswer { id, by, .. } => {
+            Event::QuestionAsk { id, agent, to, req } => self.question(cx, id, &agent, &to, req),
+            Event::PermissionAnswer { id, by, .. } | Event::QuestionAnswer { id, by, .. } => {
                 let handle = {
                     let mut state = self.lock();
                     if by == state.me {
@@ -481,6 +483,54 @@ impl Session {
                     id,
                     by: me,
                     outcome,
+                });
+            }
+            Ok(())
+        });
+    }
+
+    fn question(
+        &self,
+        cx: &ConnectionTo<Client>,
+        id: ReqId,
+        agent: &str,
+        to: &[HumanId],
+        mut req: CreateElicitationRequest,
+    ) {
+        let me = self.lock().me.clone();
+
+        if !to.contains(&me) {
+            let notice = format!("\n[{agent}] asks: {}\n", req.message);
+            self.notify(
+                cx,
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(notice.into())),
+            );
+            return;
+        }
+
+        if let ElicitationMode::Form(form) = &mut req.mode
+            && let ElicitationScope::Session(scope) = &mut form.scope
+        {
+            scope.session_id = self.id.clone();
+            scope.tool_call_id = scope.tool_call_id.as_ref().map(|call| scoped(agent, call));
+        }
+        let sent = cx.send_request(req);
+        self.lock()
+            .asks
+            .insert(id.clone(), sent.cancellation_handle());
+
+        let session = self.clone();
+        let _ = cx.spawn(async move {
+            let response = sent
+                .block_task()
+                .await
+                .unwrap_or_else(|_| CreateElicitationResponse::new(ElicitationAction::Cancel));
+            let pending = session.lock().asks.remove(&id).is_some();
+            if pending {
+                session.room.send(Event::QuestionAnswer {
+                    id,
+                    by: me,
+                    response,
                 });
             }
             Ok(())
