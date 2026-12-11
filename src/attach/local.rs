@@ -17,6 +17,9 @@ use crate::lock;
 
 const DEFAULT_OUTPUT_LIMIT: usize = 1024 * 1024;
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 #[derive(Clone)]
 pub struct Local {
     root: Arc<PathBuf>,
@@ -124,6 +127,8 @@ impl Local {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(windows)]
+        command.creation_flags(CREATE_NO_WINDOW);
 
         let mut child = command.spawn().map_err(Error::into_internal_error)?;
         let output = Arc::new(Mutex::new(Output {
