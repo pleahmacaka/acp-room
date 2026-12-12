@@ -52,6 +52,7 @@ fn options(url: &str, cwd: &std::path::Path) -> Options {
         cwd: cwd.to_owned(),
         history: 10,
         session: None,
+        config: Vec::new(),
     }
 }
 

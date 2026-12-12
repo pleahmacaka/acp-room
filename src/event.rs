@@ -4,7 +4,8 @@ use std::fmt;
 use agent_client_protocol::schema::MaybeUndefined;
 use agent_client_protocol::v1::schema::{
     ContentBlock, CreateElicitationRequest, CreateElicitationResponse, RequestPermissionOutcome,
-    RequestPermissionRequest, SessionId, SessionUpdate, StopReason,
+    RequestPermissionRequest, SessionConfigId, SessionConfigOptionValue, SessionId, SessionUpdate,
+    StopReason,
 };
 use serde::{Deserialize, Serialize};
 
@@ -98,6 +99,12 @@ pub enum Event {
     Cancel {
         by: HumanId,
     },
+    Configure {
+        by: HumanId,
+        agent: AgentId,
+        option: SessionConfigId,
+        value: SessionConfigOptionValue,
+    },
 }
 
 impl Event {
@@ -121,7 +128,8 @@ impl Event {
             | (
                 Self::PermissionAnswer { by: name, .. }
                 | Self::QuestionAnswer { by: name, .. }
-                | Self::Cancel { by: name },
+                | Self::Cancel { by: name }
+                | Self::Configure { by: name, .. },
                 Participant::Human(id),
             ) => name == id,
             _ => false,
@@ -134,7 +142,9 @@ impl Event {
             Self::AgentUpdate { update, .. } => {
                 matches!(
                     update,
-                    SessionUpdate::SessionInfoUpdate(_) | SessionUpdate::AvailableCommandsUpdate(_)
+                    SessionUpdate::SessionInfoUpdate(_)
+                        | SessionUpdate::AvailableCommandsUpdate(_)
+                        | SessionUpdate::ConfigOptionUpdate(_)
                 )
             }
             _ => true,

@@ -390,7 +390,10 @@ impl Session {
                     let _ = handle.cancel();
                 }
             }
-            Event::Join { .. } | Event::Leave { .. } | Event::Cancel { .. } => {}
+            Event::Join { .. }
+            | Event::Leave { .. }
+            | Event::Cancel { .. }
+            | Event::Configure { .. } => {}
         }
     }
 

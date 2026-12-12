@@ -3,17 +3,18 @@ use std::path::PathBuf;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, Content, ContentBlock, ContentChunk,
-    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
+    CancelNotification, ClientCapabilities, ConfigOptionUpdate, Content, ContentBlock,
+    ContentChunk, CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
     ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
     InitializeResponse, KillTerminalRequest, KillTerminalResponse, ListSessionsRequest,
     LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse, ReadTextFileRequest,
     ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionId,
-    SessionInfo, SessionNotification, SessionUpdate, TerminalOutputRequest, ToolCall,
-    ToolCallContent, ToolCallId, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
+    SessionConfigOption, SessionConfigOptionValue, SessionId, SessionInfo, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, TerminalOutputRequest, ToolCall, ToolCallContent,
+    ToolCallId, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest,
+    WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
@@ -81,6 +82,7 @@ pub async fn run_reporting(
     let local = Local::new(&options.cwd)?;
     let cwd = options.cwd;
     let load = options.session;
+    let config = options.config;
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
     let questions_tx = asks_tx.clone();
@@ -192,9 +194,12 @@ pub async fn run_reporting(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let id = start_session(&cx, cwd, load).await?;
+            let (id, config) = start_session(&cx, cwd, load, config).await?;
             let _ = started.send(id.clone());
             session.import(&id, &mut updates_rx);
+            if !config.is_empty() {
+                session.room.send(configured(&session.me, config));
+            }
             let Err(error) = session.drive(&cx, &id, rx, updates_rx, asks_rx).await;
 
             Err(Error::internal_error().data(format!("{error:#}")))
@@ -233,25 +238,45 @@ async fn start_session(
     cx: &ConnectionTo<Agent>,
     cwd: PathBuf,
     load: Option<SessionId>,
-) -> Result<SessionId, Error> {
+    config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
+) -> Result<(SessionId, Vec<SessionConfigOption>), Error> {
     let init = initialize(cx).await?;
 
-    let Some(id) = load else {
-        let session = cx
-            .send_request(NewSessionRequest::new(cwd))
-            .block_task()
-            .await?;
-        return Ok(session.session_id);
+    let (id, mut options) = match load {
+        None => {
+            let session = cx
+                .send_request(NewSessionRequest::new(cwd))
+                .block_task()
+                .await?;
+            (session.session_id, session.config_options)
+        }
+        Some(id) => {
+            if !init.agent_capabilities.load_session {
+                return Err(Error::invalid_request().data("this harness cannot load sessions"));
+            }
+            let session = cx
+                .send_request(LoadSessionRequest::new(id.clone(), cwd))
+                .block_task()
+                .await?;
+            (id, session.config_options)
+        }
     };
 
-    if !init.agent_capabilities.load_session {
-        return Err(Error::invalid_request().data("this harness cannot load sessions"));
+    for (option, value) in config {
+        let set = cx
+            .send_request(SetSessionConfigOptionRequest::new(
+                id.clone(),
+                option,
+                value,
+            ))
+            .block_task()
+            .await;
+        if let Ok(set) = set {
+            options = Some(set.config_options);
+        }
     }
-    cx.send_request(LoadSessionRequest::new(id.clone(), cwd))
-        .block_task()
-        .await?;
 
-    Ok(id)
+    Ok((id, options.unwrap_or_default()))
 }
 
 async fn initialize(cx: &ConnectionTo<Agent>) -> Result<InitializeResponse, Error> {
@@ -472,6 +497,24 @@ impl Session {
                     self.cancel_asks();
                 }
             }
+            Event::Configure {
+                agent,
+                option,
+                value,
+                ..
+            } if agent == self.me => {
+                let sent = cx.send_request(SetSessionConfigOptionRequest::new(
+                    id.clone(),
+                    option,
+                    value,
+                ));
+                let room = self.room.clone();
+                tokio::spawn(async move {
+                    if let Ok(set) = sent.block_task().await {
+                        room.send(configured(&agent, set.config_options));
+                    }
+                });
+            }
             _ => {}
         }
     }
@@ -500,7 +543,8 @@ impl Session {
             | SessionUpdate::ToolCall(_)
             | SessionUpdate::ToolCallUpdate(_)
             | SessionUpdate::SessionInfoUpdate(_)
-            | SessionUpdate::AvailableCommandsUpdate(_) => {}
+            | SessionUpdate::AvailableCommandsUpdate(_)
+            | SessionUpdate::ConfigOptionUpdate(_) => {}
             _ => return,
         }
 
@@ -615,6 +659,13 @@ impl Session {
         for (_, pending) in self.asks.drain() {
             pending.cancel();
         }
+    }
+}
+
+fn configured(agent: &str, options: Vec<SessionConfigOption>) -> Event {
+    Event::AgentUpdate {
+        agent: agent.to_owned(),
+        update: SessionUpdate::ConfigOptionUpdate(ConfigOptionUpdate::new(options)),
     }
 }
 
