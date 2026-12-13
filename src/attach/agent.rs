@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
@@ -8,8 +9,8 @@ use agent_client_protocol::v1::schema::{
     CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
     ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
     InitializeResponse, KillTerminalRequest, KillTerminalResponse, ListSessionsRequest,
-    LoadSessionRequest, NewSessionRequest, PromptRequest, PromptResponse, ReadTextFileRequest,
-    ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, PromptResponse,
+    ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
     SessionConfigOption, SessionConfigOptionValue, SessionId, SessionInfo, SessionNotification,
     SessionUpdate, SetSessionConfigOptionRequest, TerminalOutputRequest, ToolCall, ToolCallContent,
@@ -20,7 +21,7 @@ use agent_client_protocol::v1::{ConnectionTo, Responder};
 use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
 use anyhow::{Context, bail};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 use super::Options;
 use super::local::Local;
@@ -83,6 +84,7 @@ pub async fn run_reporting(
     let cwd = options.cwd;
     let load = options.session;
     let config = options.config;
+    let servers = options.mcp_servers;
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
     let questions_tx = asks_tx.clone();
@@ -194,7 +196,7 @@ pub async fn run_reporting(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let (id, config) = start_session(&cx, cwd, load, config).await?;
+            let (id, config) = start_session(&cx, cwd, load, config, servers).await?;
             let _ = started.send(id.clone());
             session.import(&id, &mut updates_rx);
             if !config.is_empty() {
@@ -239,13 +241,14 @@ async fn start_session(
     cwd: PathBuf,
     load: Option<SessionId>,
     config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
+    servers: Vec<McpServer>,
 ) -> Result<(SessionId, Vec<SessionConfigOption>), Error> {
     let init = initialize(cx).await?;
 
     let (id, mut options) = match load {
         None => {
             let session = cx
-                .send_request(NewSessionRequest::new(cwd))
+                .send_request(NewSessionRequest::new(cwd).mcp_servers(servers))
                 .block_task()
                 .await?;
             (session.session_id, session.config_options)
@@ -255,7 +258,7 @@ async fn start_session(
                 return Err(Error::invalid_request().data("this harness cannot load sessions"));
             }
             let session = cx
-                .send_request(LoadSessionRequest::new(id.clone(), cwd))
+                .send_request(LoadSessionRequest::new(id.clone(), cwd).mcp_servers(servers))
                 .block_task()
                 .await?;
             (id, session.config_options)
@@ -306,6 +309,7 @@ struct Session {
     asks: HashMap<ReqId, Pending>,
     next_ask: u64,
     commands: HashSet<String>,
+    cancel: Arc<Notify>,
 }
 
 struct Turn {
@@ -348,6 +352,7 @@ impl Session {
             asks: HashMap::new(),
             next_ask: 0,
             commands: HashSet::new(),
+            cancel: options.cancel.clone(),
         };
 
         Ok((session, rx))
@@ -427,6 +432,7 @@ impl Session {
         mut asks: UnboundedReceiver<Ask>,
     ) -> anyhow::Result<std::convert::Infallible> {
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+        let cancel = self.cancel.clone();
 
         loop {
             self.start_turn(cx, id, &done_tx);
@@ -440,6 +446,11 @@ impl Session {
                     None => bail!("room connection lost"),
                 },
                 Some(done) = done_rx.recv() => self.on_done(done),
+                () = cancel.notified() => {
+                    if self.turn.is_some() {
+                        self.stop(cx, id);
+                    }
+                }
             }
         }
     }
@@ -493,8 +504,7 @@ impl Session {
                     .as_ref()
                     .is_some_and(|turn| turn.starters.contains(&by));
                 if started || self.owner.as_ref() == Some(&by) {
-                    let _ = cx.send_notification(CancelNotification::new(id.clone()));
-                    self.cancel_asks();
+                    self.stop(cx, id);
                 }
             }
             Event::Configure {
@@ -653,6 +663,11 @@ impl Session {
         tokio::spawn(async move {
             let _ = done.send(sent.block_task().await);
         });
+    }
+
+    fn stop(&mut self, cx: &ConnectionTo<Agent>, id: &SessionId) {
+        let _ = cx.send_notification(CancelNotification::new(id.clone()));
+        self.cancel_asks();
     }
 
     fn cancel_asks(&mut self) {

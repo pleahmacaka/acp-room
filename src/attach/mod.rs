@@ -3,10 +3,14 @@ pub mod local;
 pub mod prompt;
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
-use agent_client_protocol::v1::schema::{SessionConfigId, SessionConfigOptionValue, SessionId};
+use agent_client_protocol::v1::schema::{
+    McpServer, SessionConfigId, SessionConfigOptionValue, SessionId,
+};
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
 use anyhow::Context;
+use tokio::sync::Notify;
 
 pub use agent::{run, run_reporting, sessions};
 
@@ -20,6 +24,8 @@ pub struct Options {
     pub history: usize,
     pub session: Option<SessionId>,
     pub config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
+    pub mcp_servers: Vec<McpServer>,
+    pub cancel: Arc<Notify>,
 }
 
 pub fn find(id: &str) -> anyhow::Result<tackroom::Detected> {

@@ -53,6 +53,8 @@ fn options(url: &str, cwd: &std::path::Path) -> Options {
         history: 10,
         session: None,
         config: Vec::new(),
+        mcp_servers: Vec::new(),
+        cancel: Default::default(),
     }
 }
 

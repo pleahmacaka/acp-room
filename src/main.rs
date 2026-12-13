@@ -203,6 +203,8 @@ async fn main() -> anyhow::Result<()> {
                 history,
                 session: session.map(SessionId::new),
                 config: Vec::new(),
+                mcp_servers: Vec::new(),
+                cancel: Default::default(),
             };
             let transport = attach::spawnable(&detected)?;
             attach::run(options, harness, transport).await
