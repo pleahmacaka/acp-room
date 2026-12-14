@@ -204,6 +204,7 @@ async fn main() -> anyhow::Result<()> {
                 session: session.map(SessionId::new),
                 config: Vec::new(),
                 mcp_servers: Vec::new(),
+                additional_directories: Vec::new(),
                 cancel: Default::default(),
             };
             let transport = attach::spawnable(&detected)?;

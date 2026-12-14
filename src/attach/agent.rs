@@ -85,6 +85,7 @@ pub async fn run_reporting(
     let load = options.session;
     let config = options.config;
     let servers = options.mcp_servers;
+    let directories = options.additional_directories;
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
     let questions_tx = asks_tx.clone();
@@ -196,7 +197,7 @@ pub async fn run_reporting(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let (id, config) = start_session(&cx, cwd, load, config, servers).await?;
+            let (id, config) = start_session(&cx, cwd, load, config, servers, directories).await?;
             let _ = started.send(id.clone());
             session.import(&id, &mut updates_rx);
             if !config.is_empty() {
@@ -242,25 +243,27 @@ async fn start_session(
     load: Option<SessionId>,
     config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
     servers: Vec<McpServer>,
+    directories: Vec<PathBuf>,
 ) -> Result<(SessionId, Vec<SessionConfigOption>), Error> {
     let init = initialize(cx).await?;
+    let (servers, directories) = supported(&init, servers, directories);
 
     let (id, mut options) = match load {
         None => {
-            let session = cx
-                .send_request(NewSessionRequest::new(cwd).mcp_servers(servers))
-                .block_task()
-                .await?;
+            let request = NewSessionRequest::new(cwd)
+                .mcp_servers(servers)
+                .additional_directories(directories);
+            let session = cx.send_request(request).block_task().await?;
             (session.session_id, session.config_options)
         }
         Some(id) => {
             if !init.agent_capabilities.load_session {
                 return Err(Error::invalid_request().data("this harness cannot load sessions"));
             }
-            let session = cx
-                .send_request(LoadSessionRequest::new(id.clone(), cwd).mcp_servers(servers))
-                .block_task()
-                .await?;
+            let request = LoadSessionRequest::new(id.clone(), cwd)
+                .mcp_servers(servers)
+                .additional_directories(directories);
+            let session = cx.send_request(request).block_task().await?;
             (id, session.config_options)
         }
     };
@@ -280,6 +283,29 @@ async fn start_session(
     }
 
     Ok((id, options.unwrap_or_default()))
+}
+
+fn supported(
+    init: &InitializeResponse,
+    servers: Vec<McpServer>,
+    directories: Vec<PathBuf>,
+) -> (Vec<McpServer>, Vec<PathBuf>) {
+    let capabilities = &init.agent_capabilities;
+    let transports = &capabilities.mcp_capabilities;
+    let servers = servers
+        .into_iter()
+        .filter(|server| match server {
+            McpServer::Http(_) => transports.http,
+            McpServer::Sse(_) => transports.sse,
+            _ => true,
+        })
+        .collect();
+    let directories = match capabilities.session_capabilities.additional_directories {
+        Some(_) => directories,
+        None => Vec::new(),
+    };
+
+    (servers, directories)
 }
 
 async fn initialize(cx: &ConnectionTo<Agent>) -> Result<InitializeResponse, Error> {

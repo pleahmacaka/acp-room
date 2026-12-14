@@ -25,6 +25,7 @@ pub struct Options {
     pub session: Option<SessionId>,
     pub config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
     pub mcp_servers: Vec<McpServer>,
+    pub additional_directories: Vec<PathBuf>,
     pub cancel: Arc<Notify>,
 }
 
