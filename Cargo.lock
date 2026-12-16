@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "acp-room"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
@@ -1858,9 +1858,9 @@ dependencies = [
 
 [[package]]
 name = "tackroom"
-version = "0.1.2"
+version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9cf2fc5655478563994795be35c1728404c85d5e206594c6b7d4b78b56e2fe7"
+checksum = "ef2cb517a715d085213eee171628b48a311bd5cfbac6a1953f1e62b20218688f"
 dependencies = [
  "base64",
  "bzip2",
