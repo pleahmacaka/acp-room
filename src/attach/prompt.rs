@@ -146,7 +146,28 @@ impl Chat {
         self.lines.last().map_or(0, |line| line.seq)
     }
 
+    #[must_use]
+    pub const fn delivered(&self) -> usize {
+        self.delivered
+    }
+
+    pub fn rewind(&mut self, delivered: usize) {
+        self.delivered = self.delivered.min(delivered);
+    }
+
     pub fn command(&mut self, me: &str, commands: &HashSet<String>) -> Option<Vec<ContentBlock>> {
+        let blocks = self.pending_command(me, commands)?;
+        self.delivered = self.lines.len();
+
+        Some(blocks)
+    }
+
+    #[must_use]
+    pub fn pending_command(
+        &self,
+        me: &str,
+        commands: &HashSet<String>,
+    ) -> Option<Vec<ContentBlock>> {
         let own = self.own.as_ref();
         let fresh = self.lines[self.delivered..]
             .iter()
@@ -173,7 +194,6 @@ impl Chat {
         let blocks = std::iter::once(ContentBlock::from(typed.clone()))
             .chain(extra.iter().cloned())
             .collect();
-        self.delivered = self.lines.len();
 
         Some(blocks)
     }

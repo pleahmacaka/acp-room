@@ -12,13 +12,13 @@ use agent_client_protocol::v1::schema::{
     LoadSessionRequest, McpServer, Meta, NewSessionRequest, PromptRequest, PromptResponse,
     ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
-    SessionConfigOption, SessionConfigOptionValue, SessionId, SessionInfo, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt, TerminalOutputRequest, ToolCall,
-    ToolCallId, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest,
-    WriteTextFileResponse,
+    SessionConfigOption, SessionConfigOptionValue, SessionId, SessionInfo, SessionInfoUpdate,
+    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt,
+    TerminalOutputRequest, ToolCall, ToolCallId, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::v1::{ConnectionTo, Responder};
-use agent_client_protocol::{Agent, Client, DynConnectTo, Error};
+use agent_client_protocol::{Agent, Client, DynConnectTo, Error, Handled, UntypedMessage};
 use anyhow::{Context, bail};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::{Notify, oneshot};
@@ -26,6 +26,7 @@ use tokio::sync::{Notify, oneshot};
 use super::Options;
 use super::local::Local;
 use super::prompt::{Chat, unframe};
+use super::tasks;
 use crate::event::{
     AgentId, Down, Event, HumanId, Participant, ReqId, agent_names, mentions, text_of,
 };
@@ -64,6 +65,10 @@ type Done = Result<PromptResponse, Error>;
 
 const PAGE_LIMIT: usize = 4 << 20;
 
+const STEERING: &str = "_session/steering";
+
+pub const STEERS_KEY: &str = "acp-room/steers";
+
 pub async fn run(
     options: Options,
     harness: String,
@@ -90,12 +95,28 @@ pub async fn run_reporting(
         system_prompt: options.system_prompt,
     };
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
+    let tasks_tx = updates_tx.clone();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
     let questions_tx = asks_tx.clone();
 
     Client
         .v1()
         .name("acp-room")
+        .on_receive_notification(
+            async move |message: UntypedMessage, cx| {
+                Ok(match tasks::update(&message) {
+                    Some(update) => {
+                        let _ = tasks_tx.send(update);
+                        Handled::Yes
+                    }
+                    None => Handled::No {
+                        message: (message, cx),
+                        retry: false,
+                    },
+                })
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
         .on_receive_notification(
             async move |notification: SessionNotification, _cx| {
                 let _ = updates_tx.send(notification.update);
@@ -200,12 +221,16 @@ pub async fn run_reporting(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let (id, config) =
+            let (id, config, steering) =
                 start_session(&cx, cwd, load, config, servers, directories, extra).await?;
             let _ = started.send(id.clone());
             session.import(&id, &mut updates_rx);
             if !config.is_empty() {
                 session.room.send(configured(&session.me, config));
+            }
+            if steering {
+                session.steering = true;
+                session.room.send(steers(&session.me));
             }
             let Err(error) = session.drive(&cx, &id, rx, updates_rx, asks_rx).await;
 
@@ -254,8 +279,15 @@ async fn start_session(
     servers: Vec<McpServer>,
     directories: Vec<PathBuf>,
     extra: Extra,
-) -> Result<(SessionId, Vec<SessionConfigOption>), Error> {
+) -> Result<(SessionId, Vec<SessionConfigOption>, bool), Error> {
     let init = initialize(cx).await?;
+    let steering = init
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("steering"))
+        .and_then(|steering| steering.get("supported"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
     let (servers, directories) = supported(&init, servers, directories);
     let advertised = init
         .agent_capabilities
@@ -302,7 +334,7 @@ async fn start_session(
         }
     }
 
-    Ok((id, options.unwrap_or_default()))
+    Ok((id, options.unwrap_or_default(), steering))
 }
 
 fn supported(
@@ -334,7 +366,8 @@ async fn initialize(cx: &ConnectionTo<Agent>) -> Result<InitializeResponse, Erro
             .read_text_file(true)
             .write_text_file(true))
         .terminal(true)
-        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()));
+        .elicitation(ElicitationCapabilities::new().form(ElicitationFormCapabilities::new()))
+        .meta(tasks::capabilities());
     cx.send_request(
         InitializeRequest::new(ProtocolVersion::V1)
             .client_capabilities(capabilities)
@@ -356,7 +389,10 @@ struct Session {
     next_ask: u64,
     commands: HashSet<String>,
     cancel: Arc<Notify>,
+    steering: bool,
 }
+
+type Unsteered = (usize, HashSet<HumanId>);
 
 struct Turn {
     starters: HashSet<HumanId>,
@@ -400,6 +436,7 @@ impl Session {
             next_ask: 0,
             commands: HashSet::new(),
             cancel: options.cancel.clone(),
+            steering: false,
         };
 
         Ok((session, rx))
@@ -479,6 +516,7 @@ impl Session {
         mut asks: UnboundedReceiver<Ask>,
     ) -> anyhow::Result<std::convert::Infallible> {
         let (done_tx, mut done_rx) = mpsc::unbounded_channel::<Done>();
+        let (unsteered_tx, mut unsteered_rx) = mpsc::unbounded_channel::<Unsteered>();
         let cancel = self.cancel.clone();
 
         loop {
@@ -489,10 +527,17 @@ impl Session {
                 Some(update) = updates.recv() => self.on_update(update),
                 Some(ask) = asks.recv() => self.on_ask(ask),
                 down = room.recv() => match down {
-                    Some(down) => self.on_room(cx, id, down),
+                    Some(down) => {
+                        self.on_room(cx, id, down);
+                        self.steer(cx, id, &unsteered_tx);
+                    }
                     None => bail!("room connection lost"),
                 },
                 Some(done) = done_rx.recv() => self.on_done(done),
+                Some((delivered, starters)) = unsteered_rx.recv() => {
+                    self.chat.rewind(delivered);
+                    self.wake.get_or_insert_default().extend(starters);
+                }
                 () = cancel.notified() => {
                     if self.turn.is_some() {
                         self.stop(cx, id);
@@ -712,6 +757,59 @@ impl Session {
         });
     }
 
+    fn steer(
+        &mut self,
+        cx: &ConnectionTo<Agent>,
+        id: &SessionId,
+        unsteered: &UnboundedSender<Unsteered>,
+    ) {
+        if !self.steering
+            || self.turn.is_none()
+            || self.wake.is_none()
+            || self
+                .chat
+                .pending_command(&self.me, &self.commands)
+                .is_some()
+        {
+            return;
+        }
+        let (Some(turn), Some(starters)) = (self.turn.as_mut(), self.wake.take()) else {
+            return;
+        };
+
+        let delivered = self.chat.delivered();
+        let prompt = self.chat.compose(&self.me);
+        turn.starters.extend(starters.iter().cloned());
+        turn.upto = self.chat.last_seq();
+        let params = serde_json::json!({
+            "sessionId": id,
+            "prompt": prompt,
+            "_meta": { "steering": { "idleBehavior": "promptRequired" } },
+        });
+        let request = match UntypedMessage::new(STEERING, params) {
+            Ok(request) => request,
+            Err(_) => {
+                let _ = unsteered.send((delivered, starters));
+                return;
+            }
+        };
+
+        let sent = cx.send_request(request);
+        let unsteered = unsteered.clone();
+        tokio::spawn(async move {
+            let outcome = sent.block_task().await;
+            let taken = outcome.as_ref().is_ok_and(|reply| {
+                matches!(
+                    reply["outcome"].as_str(),
+                    Some("injected" | "startedNewTurn")
+                )
+            });
+            if !taken {
+                let _ = unsteered.send((delivered, starters));
+            }
+        });
+    }
+
     fn stop(&mut self, cx: &ConnectionTo<Agent>, id: &SessionId) {
         let _ = cx.send_notification(CancelNotification::new(id.clone()));
         self.cancel_asks();
@@ -721,6 +819,16 @@ impl Session {
         for (_, pending) in self.asks.drain() {
             pending.cancel();
         }
+    }
+}
+
+fn steers(agent: &str) -> Event {
+    let mut meta = Meta::new();
+    meta.insert(STEERS_KEY.to_owned(), serde_json::Value::Bool(true));
+
+    Event::AgentUpdate {
+        agent: agent.to_owned(),
+        update: SessionUpdate::SessionInfoUpdate(SessionInfoUpdate::new().meta(meta)),
     }
 }
 

@@ -1,6 +1,7 @@
 mod agent;
 pub mod local;
 pub mod prompt;
+mod tasks;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +13,8 @@ use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
 use anyhow::Context;
 use tokio::sync::Notify;
 
-pub use agent::{run, run_reporting, sessions};
+pub use agent::{STEERS_KEY, run, run_reporting, sessions};
+pub use tasks::TASK_KEY;
 
 use crate::event::HumanId;
 
