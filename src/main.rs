@@ -205,6 +205,9 @@ async fn main() -> anyhow::Result<()> {
                 config: Vec::new(),
                 mcp_servers: Vec::new(),
                 additional_directories: Vec::new(),
+                meta: None,
+                system_prompt: None,
+                intro: None,
                 cancel: Default::default(),
             };
             let transport = attach::spawnable(&detected)?;

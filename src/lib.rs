@@ -3,6 +3,7 @@ pub mod connect;
 pub mod event;
 pub mod link;
 pub mod serve;
+mod trim;
 
 use std::sync::{Mutex, MutexGuard};
 

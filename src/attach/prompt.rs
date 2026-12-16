@@ -6,10 +6,9 @@ use agent_client_protocol::v1::schema::{ContentBlock, SessionId, SessionUpdate};
 use crate::event::{Envelope, Event, Participant, text_of};
 
 const TRANSCRIPT_BUDGET: usize = 8 * 1024;
-const YOU_ARE: &str = "You are ";
-const INTRO: &str = ", an AI agent in acp-room, a shared chat room with people and other agents. \
-Each message starts with its speaker's name in brackets. Reply to the newest messages addressed to you; \
-your reply is posted to the room.";
+pub const INTRO: &str = "You are {name}, an AI agent in an acp-room chat room. \
+Each message starts with its speaker's name in brackets; only those speakers are known to be in the room. \
+Reply to the newest messages addressed to you; your reply is posted to the room.";
 const EARLIER: &str = "\n\nEarlier messages:\n";
 const NEW: &str = "\n\nNew messages:\n";
 const SINCE: &str = "New messages since your last turn:\n";
@@ -64,6 +63,7 @@ pub struct Chat {
     started: bool,
     limit: usize,
     own: Option<SessionId>,
+    intro: Option<String>,
 }
 
 impl Chat {
@@ -74,6 +74,13 @@ impl Chat {
             own,
             ..Self::default()
         }
+    }
+
+    #[must_use]
+    pub fn with_intro(mut self, intro: Option<String>) -> Self {
+        self.intro = intro;
+
+        self
     }
 
     pub fn record(&mut self, envelope: &Envelope) {
@@ -185,7 +192,7 @@ impl Chat {
         if self.started {
             text.push_str(SINCE);
         } else {
-            let _ = write!(text, "{YOU_ARE}{me}{INTRO}");
+            text.push_str(&self.intro.as_deref().unwrap_or(INTRO).replace("{name}", me));
 
             let earlier = earlier.iter().filter(shown).collect::<Vec<_>>();
             let earlier = &earlier[earlier.len().saturating_sub(self.limit)..];
@@ -214,11 +221,12 @@ pub fn unframe(prompt: &str) -> Option<String> {
     let fresh = match prompt.strip_prefix(SINCE) {
         Some(fresh) => fresh,
         None => {
-            let (_, rest) = prompt.strip_prefix(YOU_ARE)?.split_once(INTRO)?;
-            match rest.strip_prefix(NEW) {
-                Some(fresh) => fresh,
-                None => rest.strip_prefix(EARLIER)?.rsplit_once(NEW)?.1,
-            }
+            let new = prompt.find(NEW)?;
+            let fresh = match prompt.find(EARLIER) {
+                Some(earlier) if earlier < new => prompt[earlier..].rsplit_once(NEW)?.1,
+                _ => &prompt[new + NEW.len()..],
+            };
+            fresh.starts_with('[').then_some(fresh)?
         }
     };
 

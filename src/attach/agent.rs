@@ -4,16 +4,16 @@ use std::sync::Arc;
 
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ClientCapabilities, ConfigOptionUpdate, Content, ContentBlock,
-    ContentChunk, CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
+    CancelNotification, ClientCapabilities, ConfigOptionUpdate, ContentBlock, ContentChunk,
+    CreateElicitationRequest, CreateElicitationResponse, CreateTerminalRequest,
     CreateTerminalResponse, ElicitationAction, ElicitationCapabilities,
     ElicitationFormCapabilities, FileSystemCapabilities, Implementation, InitializeRequest,
     InitializeResponse, KillTerminalRequest, KillTerminalResponse, ListSessionsRequest,
-    LoadSessionRequest, McpServer, NewSessionRequest, PromptRequest, PromptResponse,
+    LoadSessionRequest, McpServer, Meta, NewSessionRequest, PromptRequest, PromptResponse,
     ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse, SessionConfigId,
     SessionConfigOption, SessionConfigOptionValue, SessionId, SessionInfo, SessionNotification,
-    SessionUpdate, SetSessionConfigOptionRequest, TerminalOutputRequest, ToolCall, ToolCallContent,
+    SessionUpdate, SetSessionConfigOptionRequest, SystemPrompt, TerminalOutputRequest, ToolCall,
     ToolCallId, WaitForTerminalExitRequest, WaitForTerminalExitResponse, WriteTextFileRequest,
     WriteTextFileResponse,
 };
@@ -62,7 +62,6 @@ impl Pending {
 
 type Done = Result<PromptResponse, Error>;
 
-const TOOL_CONTENT_LIMIT: usize = 4 * 1024;
 const PAGE_LIMIT: usize = 4 << 20;
 
 pub async fn run(
@@ -86,6 +85,10 @@ pub async fn run_reporting(
     let config = options.config;
     let servers = options.mcp_servers;
     let directories = options.additional_directories;
+    let extra = Extra {
+        meta: options.meta,
+        system_prompt: options.system_prompt,
+    };
     let (updates_tx, mut updates_rx) = mpsc::unbounded_channel();
     let (asks_tx, asks_rx) = mpsc::unbounded_channel();
     let questions_tx = asks_tx.clone();
@@ -197,7 +200,8 @@ pub async fn run_reporting(
             agent_client_protocol::on_receive_request!(),
         )
         .connect_with(transport, async move |cx: ConnectionTo<Agent>| {
-            let (id, config) = start_session(&cx, cwd, load, config, servers, directories).await?;
+            let (id, config) =
+                start_session(&cx, cwd, load, config, servers, directories, extra).await?;
             let _ = started.send(id.clone());
             session.import(&id, &mut updates_rx);
             if !config.is_empty() {
@@ -237,6 +241,11 @@ pub async fn sessions(
     Ok(sessions)
 }
 
+struct Extra {
+    meta: Option<Meta>,
+    system_prompt: Option<SystemPrompt>,
+}
+
 async fn start_session(
     cx: &ConnectionTo<Agent>,
     cwd: PathBuf,
@@ -244,15 +253,24 @@ async fn start_session(
     config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
     servers: Vec<McpServer>,
     directories: Vec<PathBuf>,
+    extra: Extra,
 ) -> Result<(SessionId, Vec<SessionConfigOption>), Error> {
     let init = initialize(cx).await?;
     let (servers, directories) = supported(&init, servers, directories);
+    let advertised = init
+        .agent_capabilities
+        .session_capabilities
+        .system_prompt
+        .is_some();
+    let system_prompt = extra.system_prompt.filter(|_| advertised);
 
     let (id, mut options) = match load {
         None => {
             let request = NewSessionRequest::new(cwd)
                 .mcp_servers(servers)
-                .additional_directories(directories);
+                .additional_directories(directories)
+                .system_prompt(system_prompt)
+                .meta(extra.meta);
             let session = cx.send_request(request).block_task().await?;
             (session.session_id, session.config_options)
         }
@@ -262,7 +280,9 @@ async fn start_session(
             }
             let request = LoadSessionRequest::new(id.clone(), cwd)
                 .mcp_servers(servers)
-                .additional_directories(directories);
+                .additional_directories(directories)
+                .system_prompt(system_prompt)
+                .meta(extra.meta);
             let session = cx.send_request(request).block_task().await?;
             (id, session.config_options)
         }
@@ -354,7 +374,8 @@ impl Session {
             who: Participant::Agent(harness),
         });
 
-        let mut chat = Chat::new(options.history, options.session.clone());
+        let mut chat =
+            Chat::new(options.history, options.session.clone()).with_intro(options.intro.clone());
         let mut agents = HashSet::new();
         let me = loop {
             match rx.recv().await.context("room closed before joining")? {
@@ -422,7 +443,7 @@ impl Session {
 
         for update in &mut history {
             match update {
-                SessionUpdate::ToolCall(call) => trim(call),
+                SessionUpdate::ToolCall(call) => crate::trim::call(call),
                 SessionUpdate::UserMessageChunk(ContentChunk {
                     content: ContentBlock::Text(text),
                     ..
@@ -737,38 +758,6 @@ fn merge(last: &mut SessionUpdate, next: &SessionUpdate) -> bool {
 
     last.text.push_str(&next.text);
     true
-}
-
-fn trim(call: &mut ToolCall) {
-    call.raw_input = None;
-    call.raw_output = None;
-
-    for item in &mut call.content {
-        let size = serde_json::to_vec(item).map_or(0, |bytes| bytes.len());
-        if size <= TOOL_CONTENT_LIMIT {
-            continue;
-        }
-
-        let note = format!("[truncated, {} KB]", size / 1024);
-        let short = match &*item {
-            ToolCallContent::Content(Content {
-                content: ContentBlock::Text(text),
-                ..
-            }) => format!("{}\n{note}", head(&text.text, TOOL_CONTENT_LIMIT)),
-            ToolCallContent::Diff(diff) => format!("{}: {note}", diff.path.display()),
-            _ => note,
-        };
-        *item = short.into();
-    }
-}
-
-fn head(text: &str, limit: usize) -> &str {
-    let mut end = limit.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-
-    &text[..end]
 }
 
 fn pages(history: Vec<SessionUpdate>) -> Vec<Vec<SessionUpdate>> {

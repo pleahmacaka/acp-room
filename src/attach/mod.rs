@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_client_protocol::v1::schema::{
-    McpServer, SessionConfigId, SessionConfigOptionValue, SessionId,
+    McpServer, Meta, SessionConfigId, SessionConfigOptionValue, SessionId, SystemPrompt,
 };
 use agent_client_protocol::{AcpAgent, AcpAgentConfig, Client, DynConnectTo};
 use anyhow::Context;
@@ -26,6 +26,9 @@ pub struct Options {
     pub config: Vec<(SessionConfigId, SessionConfigOptionValue)>,
     pub mcp_servers: Vec<McpServer>,
     pub additional_directories: Vec<PathBuf>,
+    pub meta: Option<Meta>,
+    pub system_prompt: Option<SystemPrompt>,
+    pub intro: Option<String>,
     pub cancel: Arc<Notify>,
 }
 

@@ -55,6 +55,9 @@ fn options(url: &str, cwd: &std::path::Path) -> Options {
         config: Vec::new(),
         mcp_servers: Vec::new(),
         additional_directories: Vec::new(),
+        meta: None,
+        system_prompt: None,
+        intro: None,
         cancel: Default::default(),
     }
 }

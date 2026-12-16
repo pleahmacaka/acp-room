@@ -145,10 +145,30 @@ impl Event {
                     SessionUpdate::SessionInfoUpdate(_)
                         | SessionUpdate::AvailableCommandsUpdate(_)
                         | SessionUpdate::ConfigOptionUpdate(_)
+                        | SessionUpdate::ToolCall(_)
+                        | SessionUpdate::ToolCallUpdate(_)
                 )
             }
             _ => true,
         }
+    }
+
+    #[must_use]
+    pub fn bounded(&self) -> Option<Self> {
+        let Self::AgentUpdate {
+            agent,
+            update: update @ (SessionUpdate::ToolCall(_) | SessionUpdate::ToolCallUpdate(_)),
+        } = self
+        else {
+            return None;
+        };
+        let mut update = update.clone();
+        crate::trim::update(&mut update);
+
+        Some(Self::AgentUpdate {
+            agent: agent.clone(),
+            update,
+        })
     }
 
     #[must_use]

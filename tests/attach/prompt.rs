@@ -61,3 +61,16 @@ fn unframe_recovers_what_people_typed() {
 
     assert_eq!(unframe("a prompt typed into the harness"), None);
 }
+
+#[test]
+fn custom_intro_frames_and_unframes() {
+    let mut chat = Chat::new(5, None).with_intro(Some("Be brief, {name}.".to_owned()));
+    chat.record(&envelope(1, say(human("alice"), "earlier")));
+    chat.mark_history();
+    chat.record(&envelope(2, say(human("alice"), "@codex go")));
+
+    let first = text_of(&chat.compose("codex"));
+    assert!(first.starts_with("Be brief, codex.\n\nEarlier messages:\n"));
+    assert_eq!(unframe(&first).as_deref(), Some("@codex go"));
+    assert_eq!(unframe("notes\n\nNew messages:\nnot a speaker line"), None);
+}

@@ -324,17 +324,26 @@ impl Room {
         apply_title(&mut self.title, envelope.event.title());
         let stored = envelope.event.is_stored();
         let seq = envelope.seq;
+        let kept = match envelope.event.bounded() {
+            Some(event) => Some(frame(&Down::Envelope(Box::new(Envelope {
+                seq,
+                at: envelope.at,
+                event,
+            })))?),
+            None => None,
+        };
         let text = frame(&Down::Envelope(Box::new(envelope)))?;
 
         if stored {
+            let kept = kept.unwrap_or_else(|| text.clone());
             // stored before fan-out so no subscriber sees an event a crash could lose
             if let Some(file) = &mut self.file {
-                let mut line = Vec::with_capacity(text.len() + 1);
-                line.extend_from_slice(text.as_bytes());
+                let mut line = Vec::with_capacity(kept.len() + 1);
+                line.extend_from_slice(kept.as_bytes());
                 line.push(b'\n');
                 file.write_all(&line)?;
             }
-            self.log.push((seq, text.clone()));
+            self.log.push((seq, kept));
         }
 
         self.subscribers
